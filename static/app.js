@@ -14,7 +14,7 @@ const state = {
     has_gemini_key: false,
     webhook_url: '',
     spreadsheet_url: '',
-    model_name: 'gemini-3.1-flash-lite'
+    model_name: 'gemini-3-flash-preview'
   }
 };
 
@@ -267,14 +267,14 @@ async function enumerateCameras() {
   }
 }
 
-// CAPTURA FRAME DA CÂMERA OTIMIZADO PARA ENVIO RÁPIDO (MAX 1400PX)
+// CAPTURA FRAME DA CÂMERA OTIMIZADO PARA ENVIO ULTRA-RÁPIDO (MAX 1024PX, ~70KB)
 function captureFrameAsBase64() {
   const video = DOM.video;
   const canvas = DOM.canvas;
   let width = video.videoWidth || 1280;
   let height = video.videoHeight || 720;
 
-  const maxDim = 1400;
+  const maxDim = 1024;
   if (width > maxDim || height > maxDim) {
     if (width >= height) {
       height = Math.round((height * maxDim) / width);
@@ -291,7 +291,7 @@ function captureFrameAsBase64() {
   const ctx = canvas.getContext('2d');
   ctx.drawImage(video, 0, 0, width, height);
 
-  return canvas.toDataURL('image/jpeg', 0.82);
+  return canvas.toDataURL('image/jpeg', 0.72);
 }
 
 // PARSER SEGURO DE RESPOSTA JSON (EVITA ERRO "the string did not match the expected pattern" NO SAFARI/iOS)
@@ -489,7 +489,18 @@ function clearBatch() {
   renderBatchQueue();
 }
 
-// EXTRAI TODOS OS DOCUMENTOS DO LOTE EM PARALELO (MUITO MAIS RÁPIDO)
+function dataUrlToBlob(dataUrl) {
+  const parts = dataUrl.split(',');
+  const mime = parts[0].match(/:(.*?);/)[1] || 'image/jpeg';
+  const binary = atob(parts[1]);
+  const array = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    array[i] = binary.charCodeAt(i);
+  }
+  return new Blob([array], { type: mime });
+}
+
+// EXTRAI OS DOCUMENTOS DO LOTE EM MINI-BLOCOS DE 2 (PAYLOAD LEVE PARA O TÚNEL HTTPS E PROGRESSO AO VIVO)
 async function extractBatch() {
   if (state.batchQueue.length === 0) return;
 
@@ -516,94 +527,92 @@ async function extractBatch() {
   }
 
   const totalToProcess = targetIndices.length;
-  let completedCount = 0;
+  let processedSoFar = 0;
   let successCount = 0;
   let errorCount = 0;
 
-  DOM.btnExtractBatchText.innerHTML = `<span class="spinner"></span> Extraindo ${totalToProcess} em paralelo (0/${totalToProcess})...`;
+  DOM.btnExtractBatchText.innerHTML = `<span class="spinner"></span> Extraindo 0 de ${totalToProcess}...`;
   renderBatchQueue();
   if (state.selectedIndex >= 0) {
     selectBatchItem(state.selectedIndex);
   }
 
-  const processOne = async (idx) => {
-    const item = state.batchQueue[idx];
-    const maxAttempts = 2;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      try {
-        let result;
-        if (item.type === 'base64') {
-          const resp = await fetch('/api/analyze', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ image: item.imageBase64 })
-          });
-          result = await parseJsonSafe(resp);
-          if (!resp.ok) throw new Error(result.detail || 'Falha na análise');
-        } else {
-          const formData = new FormData();
-          formData.append('file', item.file);
-          const resp = await fetch('/api/upload', {
-            method: 'POST',
-            body: formData
-          });
-          result = await parseJsonSafe(resp);
-          if (!resp.ok) throw new Error(result.detail || 'Falha ao processar arquivo');
-          if (result.preview_url) {
-            item.previewUrl = result.preview_url;
-          }
-        }
-
-        item.scanId = result.scan_id;
-        item.data = result.data || { data_recebimento: '', numero_processo: '', processo_sei: '' };
-        item.status = 'extracted';
-        successCount++;
-        break;
-      } catch (err) {
-        if (attempt < maxAttempts) {
-          await new Promise(r => setTimeout(r, 800));
-          continue;
-        }
-        console.error(`Erro no documento ${idx + 1}:`, err);
-        item.status = 'error';
-        item.errorMsg = err.message;
-        errorCount++;
+  const chunkSize = 2;
+  for (let start = 0; start < targetIndices.length; start += chunkSize) {
+    const chunkIndices = targetIndices.slice(start, start + chunkSize);
+    const formData = new FormData();
+    for (const idx of chunkIndices) {
+      const item = state.batchQueue[idx];
+      if (item.type === 'base64') {
+        const blob = dataUrlToBlob(item.imageBase64);
+        formData.append('files', blob, `doc_${idx + 1}.jpg`);
+      } else {
+        formData.append('files', item.file, item.name || `doc_${idx + 1}`);
       }
     }
 
-    completedCount++;
-    DOM.btnExtractBatchText.innerHTML = `<span class="spinner"></span> Extraindo (${completedCount}/${totalToProcess})...`;
-    if (state.selectedIndex === idx) {
-      selectBatchItem(idx);
-    } else {
-      renderBatchQueue();
-    }
-  };
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 35000);
 
-  // Executa até 2 extrações simultâneas para manter alta velocidade sem sobrecarregar o túnel/API
-  const concurrency = 2;
-  let cursor = 0;
-  const workers = Array.from({ length: Math.min(concurrency, targetIndices.length) }, async () => {
-    while (cursor < targetIndices.length) {
-      const nextIdx = targetIndices[cursor++];
-      await processOne(nextIdx);
+    try {
+      const resp = await fetch('/api/analyze-batch', {
+        method: 'POST',
+        body: formData,
+        signal: controller.signal
+      });
+      clearTimeout(timeoutId);
+
+      const payload = await parseJsonSafe(resp);
+      if (!resp.ok) {
+        throw new Error(payload.detail || 'Falha na extração do lote');
+      }
+
+      const results = payload.results || [];
+      chunkIndices.forEach((idx, pos) => {
+        const item = state.batchQueue[idx];
+        const r = results[pos];
+        if (r) {
+          item.scanId = r.scan_id;
+          item.data = r.data || { data_recebimento: '', numero_processo: '', processo_sei: '' };
+          item.status = 'extracted';
+          successCount++;
+        } else {
+          item.status = 'error';
+          errorCount++;
+        }
+      });
+    } catch (err) {
+      clearTimeout(timeoutId);
+      console.error('Erro no bloco do lote:', err);
+      const msg = err.name === 'AbortError'
+        ? 'Tempo limite excedido (35s). Verifique a conexão ou tente novamente.'
+        : err.message;
+      chunkIndices.forEach(idx => {
+        state.batchQueue[idx].status = 'error';
+        state.batchQueue[idx].errorMsg = msg;
+        errorCount++;
+      });
     }
-  });
-  await Promise.all(workers);
+
+    processedSoFar += chunkIndices.length;
+    DOM.btnExtractBatchText.innerHTML = `<span class="spinner"></span> Extraindo ${processedSoFar} de ${totalToProcess}...`;
+    renderBatchQueue();
+  }
 
   state.isScanning = false;
   DOM.laserLine.classList.remove('scanning');
   renderBatchQueue();
   loadHistory();
 
-  // Seleciona o primeiro documento extraído para revisão
   const firstExtracted = state.batchQueue.findIndex(i => i.status === 'extracted');
   if (firstExtracted >= 0) {
     selectBatchItem(firstExtracted);
+  } else if (state.selectedIndex >= 0) {
+    selectBatchItem(state.selectedIndex);
   }
 
   if (errorCount === 0) {
-    showToast(`✅ Extração paralela concluída para ${successCount} documento(s)!`, 'success', 5000);
+    showToast(`✅ Extração concluída para ${successCount} documento(s)!`, 'success', 4000);
   } else {
     showToast(`Extração finalizada: ${successCount} sucesso(s), ${errorCount} erro(s).`, 'error', 6000);
   }
@@ -891,8 +900,8 @@ async function testWebhook() {
   }
 }
 
-// REDIMENSIONA E COMPRIME IMAGENS NO NAVEGADOR (REDUZ FOTOS DE 10MB PARA ~180KB ANTES DO ENVIO)
-function compressImageFileToBase64(file, maxDim = 1400, quality = 0.82) {
+// REDIMENSIONA E COMPRIME IMAGENS NO NAVEGADOR (REDUZ FOTOS DE 10MB PARA ~70KB ANTES DO ENVIO)
+function compressImageFileToBase64(file, maxDim = 1024, quality = 0.72) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error('Falha ao ler imagem'));
@@ -932,7 +941,10 @@ async function queueUploadedFiles(fileList) {
       break;
     }
 
-    if (file.type && file.type.startsWith('image/')) {
+    const isImageFile = (file.type && file.type.startsWith('image/')) ||
+      /\.(jpe?g|png|webp|heic|heif)$/i.test(file.name || '');
+
+    if (isImageFile) {
       try {
         const compressedBase64 = await compressImageFileToBase64(file);
         addBatchItem({

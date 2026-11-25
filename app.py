@@ -14,7 +14,7 @@ from pydantic import BaseModel
 
 from config import load_config, save_config
 from database import save_scan, update_scan_status, get_history
-from extractor import extract_with_gemini, prepare_image
+from extractor import extract_with_gemini, extract_batch_with_gemini, prepare_image
 from google_sheets import send_to_google_sheets, send_batch_to_google_sheets, test_webhook_connection
 
 app = FastAPI(title="ScanJudicial - Leitor de Mandados com IA")
@@ -181,6 +181,74 @@ async def upload_and_analyze(file: UploadFile = File(...)):
         "data": ordered_data,
         "preview_url": "data:image/jpeg;base64," + base64.b64encode(jpeg_bytes).decode("utf-8")
     }
+
+@app.post("/api/analyze-batch")
+async def analyze_batch_documents(files: list[UploadFile] = File(...)):
+    cfg = load_config()
+    api_key = cfg.get("gemini_api_key", "")
+    if not api_key:
+        raise HTTPException(
+            status_code=400,
+            detail="Chave de API do Google Gemini não configurada. Configure na engrenagem no topo."
+        )
+
+    if not files or len(files) > 5:
+        raise HTTPException(status_code=400, detail="Envie entre 1 e 5 documentos por lote.")
+
+    prepared_images: list[bytes] = []
+    filenames: list[str] = []
+
+    for f in files:
+        content = await f.read()
+        fname = (f.filename or "documento").lower()
+        filenames.append(f.filename or "documento")
+
+        if fname.endswith(".pdf"):
+            import pypdf
+            reader = pypdf.PdfReader(io.BytesIO(content))
+            if len(reader.pages) > 0 and len(reader.pages[0].images) > 0:
+                raw_img = reader.pages[0].images[0].data
+            else:
+                raise HTTPException(status_code=400, detail=f"PDF '{f.filename}' não contém imagem legível.")
+            prepared_images.append(await asyncio.to_thread(prepare_image, raw_img))
+        else:
+            # Se já veio comprimido do navegador (<350KB JPEG), evita reprocessamento desnecessário
+            if len(content) <= 350000 and content[:2] == b"\xff\xd8":
+                prepared_images.append(content)
+            else:
+                prepared_images.append(await asyncio.to_thread(prepare_image, content))
+
+    try:
+        extracted_list = await asyncio.to_thread(
+            extract_batch_with_gemini,
+            prepared_images,
+            api_key,
+            cfg.get("model_name", "gemini-3-flash-preview"),
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+    results = []
+    for idx, extracted in enumerate(extracted_list):
+        ordered_data = {
+            "data_recebimento": extracted.get("data_recebimento", ""),
+            "numero_processo": extracted.get("numero_processo", ""),
+            "processo_sei": extracted.get("processo_sei", ""),
+        }
+        scan_id = save_scan({
+            "data_recebimento": ordered_data["data_recebimento"],
+            "numero_processo": ordered_data["numero_processo"],
+            "processo_sei": ordered_data["processo_sei"],
+            "status_envio": "aguardando_confirmacao",
+            "mensagem_retorno": f"Lote analisado: {filenames[idx]}",
+            "imagem_preview": ""
+        })
+        results.append({
+            "scan_id": scan_id,
+            "data": ordered_data,
+        })
+
+    return {"success": True, "results": results}
 
 @app.post("/api/send")
 def send_to_sheet_endpoint(req: SendToSheetRequest):

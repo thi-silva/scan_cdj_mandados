@@ -85,7 +85,7 @@ function doPost(e) {
 
     // Suporta envio em lote (data.rows) ou envio unitário
     var rowsInput = Array.isArray(data.rows) && data.rows.length > 0 ? data.rows : [data];
-    var rowsToWrite = rowsInput.map(function(item) {
+    var rowsToWrite = rowsInput.map(function (item) {
       return [
         item.data || item.data_recebimento || item.data_autuacao || "",
         item.judicial || item.numero_processo || item.processo_judicial || "",

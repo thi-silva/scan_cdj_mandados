@@ -28,43 +28,76 @@ def _get_genai_client(api_key: str):
     client = _GENAI_CLIENTS.get(api_key)
     if client is None:
         from google import genai
-        client = genai.Client(api_key=api_key)
+        from google.genai import types
+        # Timeout estrito de 25s por tentativa para nunca travar por minutos
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=25000),
+        )
         _GENAI_CLIENTS[api_key] = client
     return client
 
-def extract_with_gemini(image_bytes: bytes, api_key: str, model_name: str = "gemini-3.1-flash-lite") -> Dict[str, Any]:
+def _normalize_extracted_dict(item: Any) -> Dict[str, Any]:
+    if not isinstance(item, dict):
+        item = {}
+    return {
+        "data_recebimento": item.get("data_recebimento") or "",
+        "numero_processo": item.get("numero_processo") or "",
+        "processo_sei": item.get("processo_sei") or "",
+    }
+
+def extract_with_gemini(image_bytes: bytes, api_key: str, model_name: str = "gemini-3-flash-preview") -> Dict[str, Any]:
     """
-    Analisa a imagem utilizando a biblioteca oficial google-genai com baixa latência
+    Analisa 1 imagem utilizando a biblioteca oficial google-genai com baixa latência
+    """
+    results = extract_batch_with_gemini([image_bytes], api_key, model_name=model_name)
+    return results[0]
+
+def extract_batch_with_gemini(images_bytes_list: list[bytes], api_key: str, model_name: str = "gemini-3-flash-preview") -> list[Dict[str, Any]]:
+    """
+    Analisa de 1 a 5 documentos em UMA ÚNICA chamada à API Gemini (muito mais rápido).
     """
     if not api_key:
         raise ValueError("Chave de API do Gemini não configurada. Configure em Configurações.")
+    if not images_bytes_list:
+        return []
 
-    # Lista de modelos ativos e funcionais para chaves novas do Google AI Studio
+    # Modelos mais rápidos e estáveis primeiro (gemini-3-flash-preview ~2.4s, gemini-3.1-flash-lite ~4.1s)
     active_models = [
-        "gemini-3.1-flash-lite",
         "gemini-3-flash-preview",
-        "gemini-flash-latest",
+        "gemini-3.1-flash-lite",
         "gemini-flash-lite-latest",
     ]
     if model_name not in active_models:
-        model_name = "gemini-3.1-flash-lite"
+        model_name = "gemini-3-flash-preview"
 
-    # Monta fila de tentativa começando pelo modelo escolhido seguido dos fallbacks
     candidate_models = [model_name] + [m for m in active_models if m != model_name]
 
     from google.genai import types
 
     client = _get_genai_client(api_key)
+    count = len(images_bytes_list)
 
-    prompt = (
-        "Extraia em JSON estrito na ordem: "
-        "1. data_recebimento (carimbo 'RECEBIDO EM', formato DD/MM/AAAA); "
-        "2. numero_processo ('Processo nº:' padrão CNJ); "
-        "3. processo_sei (anotado na página, inclusive na vertical, formato .../XXXX-XX)."
-    )
-
-    # Garante imagem otimizada (max 1400px) enviada diretamente como JPEG bytes sem re-encodar para PNG
-    img_part = types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg")
+    contents: list[Any] = []
+    if count == 1:
+        contents.append(types.Part.from_bytes(data=images_bytes_list[0], mime_type="image/jpeg"))
+        contents.append(
+            "Extraia em JSON estrito na ordem: "
+            "1. data_recebimento (carimbo 'RECEBIDO EM', formato DD/MM/AAAA); "
+            "2. numero_processo ('Processo nº:' padrão CNJ); "
+            "3. processo_sei (anotado na página, inclusive na vertical, formato .../XXXX-XX)."
+        )
+    else:
+        for idx, img_bytes in enumerate(images_bytes_list, start=1):
+            contents.append(f"Documento {idx}:")
+            contents.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
+        contents.append(
+            f"Analise os {count} documentos acima e retorne APENAS um JSON array com exatamente {count} objetos na mesma ordem, "
+            "cada objeto contendo as 3 chaves: "
+            "\"data_recebimento\" (carimbo 'RECEBIDO EM', DD/MM/AAAA), "
+            "\"numero_processo\" ('Processo nº:' padrão CNJ), "
+            "\"processo_sei\" (anotado na página, inclusive na vertical, formato .../XXXX-XX)."
+        )
 
     last_error = None
     for candidate in candidate_models:
@@ -74,24 +107,30 @@ def extract_with_gemini(image_bytes: bytes, api_key: str, model_name: str = "gem
                 "response_mime_type": "application/json",
                 "temperature": 0.1,
             }
-            # Desabilita thinking nos modelos Gemini 3/3.1 para resposta quase instantânea
             if candidate.startswith("gemini-3"):
                 config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
 
             response = client.models.generate_content(
                 model=candidate,
-                contents=[img_part, prompt],
+                contents=contents,
                 config=types.GenerateContentConfig(**config_kwargs),
             )
 
             raw_text = response.text.strip()
-            # Limpa blocos de código markdown se houver
             if raw_text.startswith("```"):
                 raw_text = re.sub(r"^```(?:json)?\n", "", raw_text)
                 raw_text = re.sub(r"\n```$", "", raw_text)
 
-            data = json.loads(raw_text)
-            return data
+            parsed = json.loads(raw_text)
+            if count == 1:
+                if isinstance(parsed, list):
+                    parsed = parsed[0] if parsed else {}
+                return [_normalize_extracted_dict(parsed)]
+
+            if not isinstance(parsed, list):
+                parsed = [parsed]
+            normalized = [_normalize_extracted_dict(parsed[i] if i < len(parsed) else {}) for i in range(count)]
+            return normalized
 
         except Exception as e:
             last_error = e
@@ -117,11 +156,11 @@ def prepare_image(image_input) -> bytes:
     if img.mode in ("RGBA", "P"):
         img = img.convert("RGB")
     
-    # Redimensiona para até 1400px (nitidez excelente para texto/carimbos e ~4x mais rápido na rede e na IA)
-    max_dim = 1400
+    # Redimensiona para até 1200px (nitidez excelente para texto/carimbos e payload ~120-180KB)
+    max_dim = 1200
     if max(img.size) > max_dim:
         img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
 
     output = io.BytesIO()
-    img.save(output, format="JPEG", quality=82, optimize=True)
+    img.save(output, format="JPEG", quality=80, optimize=True)
     return output.getvalue()
