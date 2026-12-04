@@ -125,24 +125,13 @@ def _add_to_batch(name: str, img_bytes: bytes):
         "data": {"data_recebimento": "", "numero_processo": "", "processo_sei": ""},
     })
 
-# ABAS: CÂMERA OU UPLOAD (ATÉ 5 DOCUMENTOS)
-tab_camera, tab_upload = st.tabs(["📷 Tirar Fotos (Câmera)", "📁 Enviar Arquivos (até 5)"])
-
-with tab_camera:
-    st.caption("Tire uma foto por vez e toque em **Adicionar ao Lote** (até 5 documentos).")
-    camera_photo = st.camera_input("Fotografar Mandado Judicial")
-    if camera_photo is not None:
-        if st.button(f"➕ Adicionar Foto ao Lote ({len(st.session_state['batch_queue'])}/{MAX_BATCH_SIZE})", type="primary"):
-            try:
-                prepared = prepare_image(camera_photo.getvalue())
-                _add_to_batch(f"Câmera #{len(st.session_state['batch_queue']) + 1}", prepared)
-                st.rerun()
-            except Exception as e:
-                st.error(f"Erro ao processar foto: {e}")
+# ABAS: UPLOAD/CÂMERA NATIVA (ALTA NITIDEZ) PRIMEIRO, CÂMERA AO VIVO DEPOIS
+tab_upload, tab_camera = st.tabs(["📸 Foto / Arquivos (Alta Nitidez - Recomendado)", "🎥 Câmera Rápida do Navegador"])
 
 with tab_upload:
+    st.info("📱 **Dica no celular:** toque em **Browse files** → **Câmera** para tirar a foto com o autofoco em alta resolução (muito mais nítido para ler o número do processo e o SEI manuscrito!).")
     uploaded_files = st.file_uploader(
-        "Selecione até 5 fotos ou PDFs",
+        "Tire fotos pela câmera do aparelho ou selecione até 5 fotos/PDFs",
         type=["jpg", "jpeg", "png", "webp", "pdf"],
         accept_multiple_files=True,
     )
@@ -158,6 +147,18 @@ with tab_upload:
                 except Exception as e:
                     st.error(f"Erro em '{uf.name}': {e}")
             st.rerun()
+
+with tab_camera:
+    st.caption("⚠️ A câmera embutida do navegador pode gerar imagens mais borradas no celular. Prefira a primeira aba sempre que possível.")
+    camera_photo = st.camera_input("Fotografar Mandado Judicial")
+    if camera_photo is not None:
+        if st.button(f"➕ Adicionar Foto ao Lote ({len(st.session_state['batch_queue'])}/{MAX_BATCH_SIZE})", type="primary"):
+            try:
+                prepared = prepare_image(camera_photo.getvalue())
+                _add_to_batch(f"Câmera #{len(st.session_state['batch_queue']) + 1}", prepared)
+                st.rerun()
+            except Exception as e:
+                st.error(f"Erro ao processar foto: {e}")
 
 # PAINEL DO LOTE
 queue = st.session_state["batch_queue"]

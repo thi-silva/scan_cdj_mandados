@@ -2,8 +2,9 @@ import os
 import json
 import base64
 import re
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Any, Optional
-from PIL import Image
+from PIL import Image, ImageOps, ImageEnhance
 import io
 
 SYSTEM_INSTRUCTION = """
@@ -48,23 +49,38 @@ def _normalize_extracted_dict(item: Any) -> Dict[str, Any]:
         "processo_sei": item.get("processo_sei") or "",
     }
 
-def extract_with_gemini(image_bytes: bytes, api_key: str, model_name: str = "gemini-3-flash-preview") -> Dict[str, Any]:
-    """
-    Analisa 1 imagem utilizando a biblioteca oficial google-genai com baixa latência
-    """
-    results = extract_batch_with_gemini([image_bytes], api_key, model_name=model_name)
-    return results[0]
+def _is_valid_cnj(cnj: str) -> bool:
+    """Valida o dígito verificador (DD) de um número CNJ NNNNNNN-DD.AAAA.J.TR.OOOO pelo módulo 97."""
+    digits = re.sub(r"\D", "", cnj or "")
+    if len(digits) != 20:
+        return False
+    nnnnnnn = digits[:7]
+    dd = int(digits[7:9])
+    rest = digits[9:]  # AAAAJTROOOO (11 dígitos)
+    expected_dd = 98 - (int(nnnnnnn + rest + "00") % 97)
+    return dd == expected_dd
 
-def extract_batch_with_gemini(images_bytes_list: list[bytes], api_key: str, model_name: str = "gemini-3-flash-preview") -> list[Dict[str, Any]]:
-    """
-    Analisa de 1 a 5 documentos em UMA ÚNICA chamada à API Gemini (muito mais rápido).
-    """
-    if not api_key:
-        raise ValueError("Chave de API do Gemini não configurada. Configure em Configurações.")
-    if not images_bytes_list:
-        return []
+def _make_left_margin_crop(image_bytes: bytes) -> Optional[bytes]:
+    """Recorta a margem esquerda (30% da largura) e gira 90° horário para deixar o SEI vertical na horizontal."""
+    try:
+        img = Image.open(io.BytesIO(image_bytes))
+        w, h = img.size
+        crop = img.crop((0, 0, int(w * 0.32), h))
+        rotated = crop.rotate(-90, expand=True)
+        out = io.BytesIO()
+        rotated.save(out, format="JPEG", quality=90)
+        return out.getvalue()
+    except Exception:
+        return None
 
-    # Modelos mais rápidos e estáveis primeiro (gemini-3-flash-preview ~2.4s, gemini-3.1-flash-lite ~4.1s)
+def _extract_single_document(
+    image_bytes: bytes,
+    api_key: str,
+    model_name: str = "gemini-3-flash-preview",
+    thinking_budget: int = 512,
+    extra_hint: str = "",
+) -> Dict[str, Any]:
+    """Extrai os 3 campos de um único documento com alta precisão."""
     active_models = [
         "gemini-3-flash-preview",
         "gemini-3.1-flash-lite",
@@ -76,30 +92,26 @@ def extract_batch_with_gemini(images_bytes_list: list[bytes], api_key: str, mode
     candidate_models = [model_name] + [m for m in active_models if m != model_name]
 
     from google.genai import types
-
     client = _get_genai_client(api_key)
-    count = len(images_bytes_list)
 
-    contents: list[Any] = []
-    if count == 1:
-        contents.append(types.Part.from_bytes(data=images_bytes_list[0], mime_type="image/jpeg"))
-        contents.append(
-            "Transcreva dígito por dígito em JSON estrito na ordem: "
-            "1. data_recebimento (carimbo 'RECEBIDO EM', formato DD/MM/AAAA); "
-            "2. numero_processo (logo após 'Processo:', 'Processo nº:', 'Autos:' ou 'Autos nº:', em maiúsculas ou minúsculas, padrão CNJ NNNNNNN-DD.AAAA.J.TR.OOOO); "
-            "3. processo_sei (anotado na página, inclusive na vertical, formato .../XXXX-XX)."
-        )
-    else:
-        for idx, img_bytes in enumerate(images_bytes_list, start=1):
-            contents.append(f"Documento {idx}:")
-            contents.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
-        contents.append(
-            f"Analise os {count} documentos acima e transcreva dígito por dígito, retornando APENAS um JSON array com exatamente {count} objetos na mesma ordem, "
-            "cada objeto contendo as 3 chaves: "
-            "\"data_recebimento\" (carimbo 'RECEBIDO EM', DD/MM/AAAA), "
-            "\"numero_processo\" (logo após 'Processo:', 'Processo nº:', 'Autos:' ou 'Autos nº:', em maiúsculas ou minúsculas, padrão CNJ), "
-            "\"processo_sei\" (anotado na página, inclusive na vertical, formato .../XXXX-XX)."
-        )
+    contents: list[Any] = [
+        "Imagem 1 (Documento completo):",
+        types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
+    ]
+    left_crop = _make_left_margin_crop(image_bytes)
+    if left_crop:
+        contents.append("Imagem 2 (Recorte ampliado da margem esquerda rotacionado na horizontal para facilitar a leitura do Processo SEI):")
+        contents.append(types.Part.from_bytes(data=left_crop, mime_type="image/jpeg"))
+
+    prompt = (
+        "Transcreva dígito por dígito em JSON estrito na ordem: "
+        "1. data_recebimento (carimbo 'RECEBIDO EM', formato DD/MM/AAAA); "
+        "2. numero_processo (logo após 'Processo:', 'Processo nº:', 'Autos:' ou 'Autos nº:', em maiúsculas ou minúsculas, padrão CNJ NNNNNNN-DD.AAAA.J.TR.OOOO); "
+        "3. processo_sei (anotado na página, geralmente na margem esquerda como mostrado na Imagem 2, formato .../XXXX-XX)."
+    )
+    if extra_hint:
+        prompt += f"\nATENÇÃO EXTRA: {extra_hint}"
+    contents.append(prompt)
 
     last_error = None
     for candidate in candidate_models:
@@ -110,7 +122,7 @@ def extract_batch_with_gemini(images_bytes_list: list[bytes], api_key: str, mode
                 "temperature": 0.0,
             }
             if candidate.startswith("gemini-3"):
-                config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+                config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=thinking_budget)
                 config_kwargs["media_resolution"] = types.MediaResolution.MEDIA_RESOLUTION_HIGH
 
             response = client.models.generate_content(
@@ -125,15 +137,9 @@ def extract_batch_with_gemini(images_bytes_list: list[bytes], api_key: str, mode
                 raw_text = re.sub(r"\n```$", "", raw_text)
 
             parsed = json.loads(raw_text)
-            if count == 1:
-                if isinstance(parsed, list):
-                    parsed = parsed[0] if parsed else {}
-                return [_normalize_extracted_dict(parsed)]
-
-            if not isinstance(parsed, list):
-                parsed = [parsed]
-            normalized = [_normalize_extracted_dict(parsed[i] if i < len(parsed) else {}) for i in range(count)]
-            return normalized
+            if isinstance(parsed, list):
+                parsed = parsed[0] if parsed else {}
+            return _normalize_extracted_dict(parsed)
 
         except Exception as e:
             last_error = e
@@ -141,9 +147,58 @@ def extract_batch_with_gemini(images_bytes_list: list[bytes], api_key: str, mode
 
     raise RuntimeError(f"Erro ao analisar com Gemini: {str(last_error)}")
 
+def extract_with_gemini(image_bytes: bytes, api_key: str, model_name: str = "gemini-3-flash-preview") -> Dict[str, Any]:
+    """
+    Analisa 1 imagem com validação automática do dígito verificador CNJ (Módulo 97).
+    """
+    if not api_key:
+        raise ValueError("Chave de API do Gemini não configurada. Configure em Configurações.")
+
+    result = _extract_single_document(image_bytes, api_key, model_name=model_name, thinking_budget=512)
+
+    # Se o número CNJ extraído falhar na validação matemática Módulo 97, faz 1 releitura focada
+    cnj = result.get("numero_processo", "")
+    if cnj and not _is_valid_cnj(cnj):
+        retry = _extract_single_document(
+            image_bytes,
+            api_key,
+            model_name=model_name,
+            thinking_budget=1536,
+            extra_hint=(
+                f"A leitura anterior '{cnj}' falhou na validação matemática do dígito verificador CNJ. "
+                "Releia com máxima atenção cada dígito após 'Processo:' / 'Autos:' (especialmente 0/8, 6/8, 3/8, 5/6, 1/7)."
+            ),
+        )
+        if _is_valid_cnj(retry.get("numero_processo", "")):
+            result = retry
+        elif retry.get("numero_processo"):
+            result = retry
+
+    return result
+
+def extract_batch_with_gemini(images_bytes_list: list[bytes], api_key: str, model_name: str = "gemini-3-flash-preview") -> list[Dict[str, Any]]:
+    """
+    Analisa de 1 a 5 documentos em paralelo, dedicando 1 chamada exclusiva de alta precisão por documento
+    (evita mistura de números entre documentos diferentes).
+    """
+    if not api_key:
+        raise ValueError("Chave de API do Gemini não configurada. Configure em Configurações.")
+    if not images_bytes_list:
+        return []
+
+    if len(images_bytes_list) == 1:
+        return [extract_with_gemini(images_bytes_list[0], api_key, model_name=model_name)]
+
+    with ThreadPoolExecutor(max_workers=min(5, len(images_bytes_list))) as executor:
+        futures = [
+            executor.submit(extract_with_gemini, img_bytes, api_key, model_name)
+            for img_bytes in images_bytes_list
+        ]
+        return [f.result() for f in futures]
+
 def prepare_image(image_input) -> bytes:
     """
-    Converte base64 data URL, bytes ou PIL Image para JPEG bytes otimizados (rápido para envio e IA)
+    Converte base64 data URL, bytes ou PIL Image para JPEG bytes nítidos (com correção EXIF e nitidez)
     """
     if isinstance(image_input, str):
         if "base64," in image_input:
@@ -154,16 +209,19 @@ def prepare_image(image_input) -> bytes:
     else:
         raise ValueError("Formato de imagem não suportado")
 
-    # Otimiza e padroniza para JPEG com Pillow
+    # Corrige orientação EXIF (importante para fotos tiradas na vertical pelo celular)
     img = Image.open(io.BytesIO(raw_bytes))
+    img = ImageOps.exif_transpose(img)
     if img.mode in ("RGBA", "P"):
         img = img.convert("RGB")
     
-    # Redimensiona para até 1600px com qualidade 88 para manter dígitos pequenos bem nítidos
-    max_dim = 1600
+    # Preserva resolução alta (até 2200px) e aplica leve nitidez para dígitos pequenos e manuscritos
+    max_dim = 2200
     if max(img.size) > max_dim:
         img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
 
+    img = ImageEnhance.Sharpness(img).enhance(1.25)
+
     output = io.BytesIO()
-    img.save(output, format="JPEG", quality=88, optimize=True)
+    img.save(output, format="JPEG", quality=92, optimize=True)
     return output.getvalue()
