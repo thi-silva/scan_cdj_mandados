@@ -267,14 +267,14 @@ async function enumerateCameras() {
   }
 }
 
-// CAPTURA FRAME DA CÂMERA OTIMIZADO PARA ENVIO ULTRA-RÁPIDO (MAX 1024PX, ~70KB)
+// CAPTURA FRAME DA CÂMERA COM ALTA NITIDEZ PARA DÍGITOS (MAX 1600PX)
 function captureFrameAsBase64() {
   const video = DOM.video;
   const canvas = DOM.canvas;
   let width = video.videoWidth || 1280;
   let height = video.videoHeight || 720;
 
-  const maxDim = 1024;
+  const maxDim = 1600;
   if (width > maxDim || height > maxDim) {
     if (width >= height) {
       height = Math.round((height * maxDim) / width);
@@ -291,7 +291,7 @@ function captureFrameAsBase64() {
   const ctx = canvas.getContext('2d');
   ctx.drawImage(video, 0, 0, width, height);
 
-  return canvas.toDataURL('image/jpeg', 0.72);
+  return canvas.toDataURL('image/jpeg', 0.86);
 }
 
 // PARSER SEGURO DE RESPOSTA JSON (EVITA ERRO "the string did not match the expected pattern" NO SAFARI/iOS)
@@ -900,8 +900,8 @@ async function testWebhook() {
   }
 }
 
-// REDIMENSIONA E COMPRIME IMAGENS NO NAVEGADOR (REDUZ FOTOS DE 10MB PARA ~70KB ANTES DO ENVIO)
-function compressImageFileToBase64(file, maxDim = 1024, quality = 0.72) {
+// REDIMENSIONA E COMPRIME IMAGENS NO NAVEGADOR MANTENDO ALTA NITIDEZ PARA LEITURA DOS DÍGITOS
+function compressImageFileToBase64(file, maxDim = 1600, quality = 0.86) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error('Falha ao ler imagem'));

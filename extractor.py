@@ -7,12 +7,14 @@ from PIL import Image
 import io
 
 SYSTEM_INSTRUCTION = """
-Você é um especialista em análise de documentos judiciais, carimbos processuais e anotações manuscritas de protocolo (Mandados de Notificação, Citação, Intimação, etc.).
-Sua tarefa é analisar a imagem fornecida (capturada por câmera ou scanner) e extrair EXCLUSIVAMENTE 3 informações, seguindo rigorosamente esta ordem:
+Você é um especialista em OCR de alta precisão para documentos judiciais, carimbos processuais e anotações manuscritas de protocolo (Mandados de Notificação, Citação, Intimação, etc.).
+Sua tarefa é analisar a imagem fornecida e extrair EXCLUSIVAMENTE 3 informações, transcrevendo cada dígito com precisão absoluta (NUNCA invente, arredonde ou substitua dígitos; leia dígito por dígito):
 
 1. "data_recebimento" (Coluna: DATA): A data em que o mandado foi recebido, identificada especificamente no carimbo de recepção (geralmente com o texto "RECEBIDO EM: DD/MM/AAAA", muitas vezes manuscrito). Retorne no formato DD/MM/AAAA.
-2. "numero_processo" (Coluna: JUDICIAL): O número do processo judicial no padrão CNJ (exemplo: "0001234-56.2026.8.00.0001"), geralmente localizado próximo a "Processo nº:". Preserve toda a pontuação e dígitos verificadores.
-3. "processo_sei" (Coluna: SEI): O número do processo SEI anotado no papel (geralmente manuscrito na página, PODENDO ESTAR ESCRITO NA VERTICAL nas margens/laterais ou na horizontal). Ele possui números antes da barra e termina obrigatoriamente na estrutura "/XXXX-XX", onde "XXXX" são 4 dígitos referentes ao ano (ex: 2025, 2026) e "XX" são 2 dígitos finais (exemplos: "00610489.001712/2025-06" ou "001712/2025-06"). Leia com extrema atenção inclusive textos inclinados ou escritos na vertical (90 graus).
+2. "numero_processo" (Coluna: JUDICIAL): O número do processo judicial no padrão CNJ (exatamente no formato NNNNNNN-DD.AAAA.J.TR.OOOO, por exemplo "0001234-56.2026.8.00.0001").
+   - ATENÇÃO AO LOCAL: Ele aparece logo após os rótulos "Processo:", "Processo nº:", "PROCESSO:", "processo:", "Autos:", "AUTOS:", "autos:" ou "Autos nº:" (independentemente de estar em maiúsculas ou minúsculas).
+   - Leia com atenção redobrada os dígitos parecidos (0/8, 6/8, 3/8, 5/6, 1/7, 4/9) e preserve toda a pontuação e dígitos verificadores exatamente como impressos.
+3. "processo_sei" (Coluna: SEI): O número do processo SEI anotado no papel (geralmente manuscrito na página, PODENDO ESTAR ESCRITO NA VERTICAL nas margens/laterais ou na horizontal). Ele possui números antes da barra e termina obrigatoriamente na estrutura "/XXXX-XX", onde "XXXX" são 4 dígitos referentes ao ano (ex: 2025, 2026) e "XX" são 2 dígitos finais (exemplos: "00610489.001712/2025-06" ou "001712/2025-06"). Leia com extrema atenção inclusive textos inclinados ou escritos na vertical (90 graus). Se não houver número SEI na página, retorne "".
 
 Retorne APENAS um JSON válido estritamente nesta ordem e com estas 3 chaves:
 {
@@ -82,9 +84,9 @@ def extract_batch_with_gemini(images_bytes_list: list[bytes], api_key: str, mode
     if count == 1:
         contents.append(types.Part.from_bytes(data=images_bytes_list[0], mime_type="image/jpeg"))
         contents.append(
-            "Extraia em JSON estrito na ordem: "
+            "Transcreva dígito por dígito em JSON estrito na ordem: "
             "1. data_recebimento (carimbo 'RECEBIDO EM', formato DD/MM/AAAA); "
-            "2. numero_processo ('Processo nº:' padrão CNJ); "
+            "2. numero_processo (logo após 'Processo:', 'Processo nº:', 'Autos:' ou 'Autos nº:', em maiúsculas ou minúsculas, padrão CNJ NNNNNNN-DD.AAAA.J.TR.OOOO); "
             "3. processo_sei (anotado na página, inclusive na vertical, formato .../XXXX-XX)."
         )
     else:
@@ -92,10 +94,10 @@ def extract_batch_with_gemini(images_bytes_list: list[bytes], api_key: str, mode
             contents.append(f"Documento {idx}:")
             contents.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
         contents.append(
-            f"Analise os {count} documentos acima e retorne APENAS um JSON array com exatamente {count} objetos na mesma ordem, "
+            f"Analise os {count} documentos acima e transcreva dígito por dígito, retornando APENAS um JSON array com exatamente {count} objetos na mesma ordem, "
             "cada objeto contendo as 3 chaves: "
             "\"data_recebimento\" (carimbo 'RECEBIDO EM', DD/MM/AAAA), "
-            "\"numero_processo\" ('Processo nº:' padrão CNJ), "
+            "\"numero_processo\" (logo após 'Processo:', 'Processo nº:', 'Autos:' ou 'Autos nº:', em maiúsculas ou minúsculas, padrão CNJ), "
             "\"processo_sei\" (anotado na página, inclusive na vertical, formato .../XXXX-XX)."
         )
 
@@ -105,10 +107,11 @@ def extract_batch_with_gemini(images_bytes_list: list[bytes], api_key: str, mode
             config_kwargs: Dict[str, Any] = {
                 "system_instruction": SYSTEM_INSTRUCTION,
                 "response_mime_type": "application/json",
-                "temperature": 0.1,
+                "temperature": 0.0,
             }
             if candidate.startswith("gemini-3"):
                 config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+                config_kwargs["media_resolution"] = types.MediaResolution.MEDIA_RESOLUTION_HIGH
 
             response = client.models.generate_content(
                 model=candidate,
@@ -156,11 +159,11 @@ def prepare_image(image_input) -> bytes:
     if img.mode in ("RGBA", "P"):
         img = img.convert("RGB")
     
-    # Redimensiona para até 1200px (nitidez excelente para texto/carimbos e payload ~120-180KB)
-    max_dim = 1200
+    # Redimensiona para até 1600px com qualidade 88 para manter dígitos pequenos bem nítidos
+    max_dim = 1600
     if max(img.size) > max_dim:
         img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
 
     output = io.BytesIO()
-    img.save(output, format="JPEG", quality=80, optimize=True)
+    img.save(output, format="JPEG", quality=88, optimize=True)
     return output.getvalue()
